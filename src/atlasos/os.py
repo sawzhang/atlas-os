@@ -1,0 +1,157 @@
+"""AtlasOS — main orchestrator that boots all subsystems.
+
+Usage::
+
+    atlas = AtlasOS.from_config("config/atlas.yaml")
+    await atlas.run()                   # blocking: coordinator + scheduler
+    await atlas.ask("plan my day")      # one-shot query
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+logger = logging.getLogger(__name__)
+
+
+class AtlasOS:
+    """Personal Agent Operating System — coordinates all subsystems."""
+
+    def __init__(
+        self,
+        config: dict,
+        config_dir: Path = Path("."),
+    ):
+        self.config = config
+        self.config_dir = config_dir
+
+        # Subsystems (initialized lazily in startup())
+        self._store: Any = None
+        self._coordinator: Any = None
+        self._scheduler: Any = None
+        self._knowledge: Any = None
+        self._value_profile: Any = None
+
+    @classmethod
+    def from_config(cls, config_path: str | Path = "config/atlas.yaml") -> AtlasOS:
+        config_path = Path(config_path)
+        if config_path.exists():
+            config = yaml.safe_load(config_path.read_text())
+        else:
+            logger.warning("Config not found at %s — using defaults", config_path)
+            config = {}
+        return cls(config=config, config_dir=config_path.parent)
+
+    async def startup(self) -> None:
+        """Initialize all subsystems in order."""
+        from atlasos.coordinator.agent import PersistentCoordinatorAgent
+        from atlasos.coordinator.store import CoordinatorStore
+        from atlasos.knowledge.graph import KnowledgeGraph
+        from atlasos.scheduler.cron_runner import CronRunner
+        from atlasos.values.profile import ValueProfile
+
+        data_dir = Path(self.config.get("atlas", {}).get("data_dir", "./data"))
+        data_dir.mkdir(parents=True, exist_ok=True)
+        db_path = data_dir / "atlas.db"
+
+        # 1. Value profile
+        value_profile_path = self.config_dir / "value_profile.yaml"
+        self._value_profile = ValueProfile.from_yaml(value_profile_path)
+        logger.info("Value profile loaded: %d values", len(self._value_profile.values))
+
+        # 2. Knowledge graph
+        self._knowledge = KnowledgeGraph(local_path=data_dir / "knowledge_graph.json")
+        await self._knowledge.initialize()
+        logger.info("Knowledge graph initialized")
+
+        # 3. Coordinator store + agent
+        self._store = CoordinatorStore(db_path=db_path)
+        coordinator_cfg = self.config.get("coordinator", {})
+
+        try:
+            from skillengine.a2a.coordinator import CoordinatorConfig
+
+            coord_config = CoordinatorConfig(
+                name="atlas-coordinator",
+                description="Atlas OS Chief of Staff — routes tasks to specialized life-domain agents",
+                remote_endpoints=coordinator_cfg.get("remote_endpoints", []),
+            )
+            self._coordinator = PersistentCoordinatorAgent(
+                config=coord_config,
+                store=self._store,
+                value_profile=self._value_profile,
+            )
+            await self._coordinator.startup()
+            logger.info("Coordinator started")
+        except ImportError:
+            logger.warning("SkillEngine A2A not available — coordinator disabled")
+
+        # 4. Scheduler
+        self._scheduler = CronRunner(db_path=db_path)
+        await self._scheduler.initialize(seed_defaults=True)
+
+        scheduler_cfg = self.config.get("scheduler", {})
+        if scheduler_cfg.get("enabled", True) and self._coordinator:
+            await self._scheduler.start(task_callback=self._coordinator.route_task)
+            logger.info("Scheduler started")
+
+        logger.info("Atlas OS startup complete")
+
+    async def shutdown(self) -> None:
+        """Graceful shutdown."""
+        if self._scheduler:
+            await self._scheduler.stop()
+        if self._coordinator:
+            await self._coordinator.shutdown()
+        logger.info("Atlas OS shutdown complete")
+
+    async def run(self) -> None:
+        """Run Atlas OS until interrupted."""
+        await self.startup()
+        try:
+            logger.info("Atlas OS running. Press Ctrl+C to stop.")
+            while True:
+                await asyncio.sleep(60)
+        except (KeyboardInterrupt, asyncio.CancelledError):
+            pass
+        finally:
+            await self.shutdown()
+
+    async def ask(self, query: str, skill: str | None = None) -> str:
+        """One-shot query through the coordinator."""
+        if self._coordinator is None:
+            await self.startup()
+
+        try:
+            from skillengine.a2a.models import A2ATaskRequest
+
+            task = A2ATaskRequest(
+                skill_name=skill or "",
+                input_text=query,
+            )
+            response = await self._coordinator.route_task(task)
+            return response.output or ""
+        except Exception as e:
+            logger.error("Query failed: %s", e)
+            return f"Error: {e}"
+
+    @property
+    def knowledge(self) -> Any:
+        return self._knowledge
+
+    @property
+    def value_profile(self) -> Any:
+        return self._value_profile
+
+    @property
+    def coordinator(self) -> Any:
+        return self._coordinator
+
+    @property
+    def scheduler(self) -> Any:
+        return self._scheduler

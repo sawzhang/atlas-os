@@ -1,0 +1,52 @@
+# Atlas OS — Default Configuration
+
+atlas:
+  name: "My Personal Agent OS"
+  version: "0.1.0"
+  data_dir: "./data"
+  skills_dir: "./skills"
+  log_level: "INFO"
+
+coordinator:
+  host: "0.0.0.0"
+  port: 8000
+  # Downstream agent endpoints (auto-discovered if empty)
+  remote_endpoints: []
+
+scheduler:
+  enabled: true
+  timezone: "Asia/Shanghai"
+  builtin_jobs:
+    daily_brief:
+      enabled: true
+      cron: "0 7 * * 1-5"   # 7am weekdays
+      skill: "daily-brief"
+    weekly_review:
+      enabled: true
+      cron: "0 18 * * 5"    # Friday 6pm
+      skill: "weekly-review"
+    health_checkin:
+      enabled: false
+      cron: "0 21 * * *"    # 9pm daily
+      skill: "health-tracker"
+    finance_weekly:
+      enabled: false
+      cron: "0 10 * * 1"    # Monday 10am
+      skill: "finance-advisor"
+
+# Default LLM settings per skill tier
+models:
+  coordinator: "claude-sonnet-4-6"
+  domain_agents: "claude-sonnet-4-6"
+  quick_tasks: "claude-haiku-4-5-20251001"
+
+# Knowledge graph namespaces
+knowledge:
+  namespace: "atlas"
+  domains:
+    - health
+    - finance
+    - work
+    - learning
+    - relationships
+    - goals

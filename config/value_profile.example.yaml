@@ -1,0 +1,42 @@
+# Atlas OS — Value Profile
+# Defines your personal values in priority order.
+# The system uses this to resolve conflicts between agent recommendations.
+# Copy to config/value_profile.yaml and customize.
+
+values:
+  - name: health
+    priority: 1
+    description: "Physical and mental wellbeing come first"
+    trigger_keywords: ["sleep", "exercise", "stress", "burnout", "tired", "energy"]
+    default_stance: "conservative"  # conservative | progressive | balanced
+
+  - name: relationships
+    priority: 2
+    description: "Deep connections with family and close friends"
+    trigger_keywords: ["family", "friend", "partner", "social", "meeting", "cancel"]
+    default_stance: "conservative"
+
+  - name: growth
+    priority: 3
+    description: "Continuous learning and skill development"
+    trigger_keywords: ["learn", "course", "book", "study", "skill", "practice"]
+    default_stance: "progressive"
+
+  - name: financial_security
+    priority: 4
+    description: "Building financial stability and avoiding unnecessary risk"
+    trigger_keywords: ["spend", "buy", "invest", "cost", "price", "subscription", "payment"]
+    default_stance: "conservative"
+
+  - name: impact
+    priority: 5
+    description: "Work that creates meaningful value for others"
+    trigger_keywords: ["project", "ship", "launch", "users", "product", "deadline"]
+    default_stance: "balanced"
+
+# Conflict resolution rules
+conflict_rules:
+  # When values conflict, surface to user rather than auto-deciding
+  surface_threshold: 2        # Surface if priority gap <= 2
+  auto_resolve_threshold: 3   # Auto-resolve if priority gap >= 3
+  spending_limit_alert: 200   # Alert on any expense > $200 USD
