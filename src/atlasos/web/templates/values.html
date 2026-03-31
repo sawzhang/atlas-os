@@ -1,0 +1,101 @@
+{% extends "base.html" %}
+{% block title %}Values — Atlas OS{% endblock %}
+
+{% block content %}
+<div class="mb-6">
+    <h1 class="text-2xl font-bold text-white">Values</h1>
+    <p class="text-gray-400 mt-1">Value conflict history and alignment drift.</p>
+</div>
+
+<!-- Drift bars -->
+<div class="bg-gray-900 border border-gray-800 rounded-xl p-5 mb-6">
+    <h2 class="text-sm font-semibold text-gray-300 mb-4">Value Alignment (last 30 days)</h2>
+    <div id="drift-container">
+        <p class="text-gray-500 text-sm">Loading…</p>
+    </div>
+</div>
+
+<!-- Conflict history -->
+<div class="bg-gray-900 border border-gray-800 rounded-xl p-5">
+    <h2 class="text-sm font-semibold text-gray-300 mb-4">Conflict History</h2>
+    <div class="overflow-x-auto">
+        <table class="w-full text-sm">
+            <thead>
+                <tr class="text-left text-xs text-gray-500 border-b border-gray-800">
+                    <th class="pb-2 font-medium">Time</th>
+                    <th class="pb-2 font-medium">Value</th>
+                    <th class="pb-2 font-medium">Severity</th>
+                    <th class="pb-2 font-medium">Tool</th>
+                    <th class="pb-2 font-medium">Explanation</th>
+                </tr>
+            </thead>
+            <tbody id="conflicts-tbody">
+                <tr><td colspan="5" class="py-4 text-gray-500">Loading…</td></tr>
+            </tbody>
+        </table>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+async function loadDrift() {
+    try {
+        const resp = await fetch('/api/values/drift?days=30');
+        const reports = await resp.json();
+        const container = document.getElementById('drift-container');
+        if (!reports.length) {
+            container.innerHTML = '<p class="text-gray-500 text-sm">No drift data available yet.</p>';
+            return;
+        }
+        container.innerHTML = reports.map(r => {
+            const pct = r.alignment_pct ?? ((1 - r.drift_score) * 100);
+            const barColor = pct >= 70 ? 'bg-green-500' : pct >= 40 ? 'bg-yellow-500' : 'bg-red-500';
+            return `
+                <div class="mb-3">
+                    <div class="flex justify-between text-xs mb-1">
+                        <span class="text-gray-300 font-medium">${r.value_name}</span>
+                        <span class="text-gray-400">${pct.toFixed(1)}% aligned</span>
+                    </div>
+                    <div class="w-full bg-gray-800 rounded-full h-2">
+                        <div class="${barColor} h-2 rounded-full" style="width: ${pct}%"></div>
+                    </div>
+                    <div class="flex gap-4 text-xs text-gray-500 mt-1">
+                        <span>${r.warned_count} warnings</span>
+                        <span>${r.blocked_count} blocked</span>
+                    </div>
+                </div>
+            `;
+        }).join('');
+    } catch (e) {}
+}
+
+async function loadConflicts() {
+    try {
+        const resp = await fetch('/api/values/conflicts?days=30');
+        const events = await resp.json();
+        const tbody = document.getElementById('conflicts-tbody');
+        if (!events.length) {
+            tbody.innerHTML = '<tr><td colspan="5" class="py-4 text-gray-500">No conflicts recorded.</td></tr>';
+            return;
+        }
+        tbody.innerHTML = events.map(e => {
+            const severityClass = e.severity === 'block' ? 'text-red-400 bg-red-900/30' : 'text-yellow-400 bg-yellow-900/30';
+            const ts = e.ts ? new Date(e.ts).toLocaleString() : '—';
+            return `<tr class="border-b border-gray-800/50">
+                <td class="py-2 text-gray-500 text-xs">${ts}</td>
+                <td class="py-2 text-indigo-400">${e.value_name}</td>
+                <td class="py-2"><span class="px-2 py-0.5 rounded text-xs font-medium ${severityClass}">${e.severity}</span></td>
+                <td class="py-2 text-gray-300 font-mono text-xs">${e.tool_name}</td>
+                <td class="py-2 text-gray-400 text-xs max-w-xs truncate" title="${e.explanation}">${e.explanation}</td>
+            </tr>`;
+        }).join('');
+    } catch (e) {}
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+    loadDrift();
+    loadConflicts();
+});
+</script>
+{% endblock %}

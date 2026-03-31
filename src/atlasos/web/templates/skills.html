@@ -1,0 +1,84 @@
+{% extends "base.html" %}
+{% block title %}Skills — Atlas OS{% endblock %}
+
+{% block content %}
+<div class="mb-6">
+    <h1 class="text-2xl font-bold text-white">Skills</h1>
+    <p class="text-gray-400 mt-1">All installed agent skills. Click a skill to view its README.</p>
+</div>
+
+<div id="skills-container">
+    <p class="text-gray-500">Loading…</p>
+</div>
+
+<!-- README modal -->
+<div id="readme-modal" class="hidden fixed inset-0 bg-black/70 z-50 flex items-center justify-center p-4">
+    <div class="bg-gray-900 border border-gray-700 rounded-xl max-w-2xl w-full max-h-[80vh] flex flex-col">
+        <div class="flex items-center justify-between px-5 py-4 border-b border-gray-800">
+            <h3 id="modal-title" class="text-sm font-semibold text-white">SKILL.md</h3>
+            <button onclick="closeModal()" class="text-gray-400 hover:text-white text-lg leading-none">&times;</button>
+        </div>
+        <pre id="modal-content" class="flex-1 overflow-auto px-5 py-4 text-xs text-gray-300 font-mono whitespace-pre-wrap"></pre>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+async function loadSkills() {
+    try {
+        const resp = await fetch('/api/skills');
+        const skills = await resp.json();
+        const container = document.getElementById('skills-container');
+        if (!skills.length) {
+            container.innerHTML = '<p class="text-gray-500">No skills installed yet. Run <code class="text-cyan-400">atlas skill new</code> to create one.</p>';
+            return;
+        }
+        container.innerHTML = `<div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">${
+            skills.map(s => `
+                <div class="bg-gray-900 border border-gray-800 hover:border-indigo-600 rounded-xl p-4 cursor-pointer transition-colors"
+                     onclick="openReadme('${s.name}')">
+                    <div class="flex items-start justify-between">
+                        <h3 class="text-sm font-semibold text-cyan-400">${s.name}</h3>
+                        ${s.has_persona ? '<span class="text-xs text-green-500 bg-green-900/30 px-2 py-0.5 rounded">persona</span>' : ''}
+                    </div>
+                    <p class="text-xs text-gray-400 mt-1 line-clamp-2">${s.description || 'No description.'}</p>
+                    ${s.tags && s.tags.length ? `<div class="flex flex-wrap gap-1 mt-2">${
+                        s.tags.map(t => `<span class="text-xs text-gray-500 bg-gray-800 px-1.5 py-0.5 rounded">${t}</span>`).join('')
+                    }</div>` : ''}
+                    <p class="text-xs text-indigo-400 mt-3">Click to view SKILL.md</p>
+                </div>
+            `).join('')
+        }</div>`;
+    } catch (e) {
+        console.error('Failed to load skills:', e);
+    }
+}
+
+async function openReadme(name) {
+    try {
+        const resp = await fetch(`/api/skills/${encodeURIComponent(name)}/readme`);
+        if (!resp.ok) {
+            alert('SKILL.md not found for: ' + name);
+            return;
+        }
+        const data = await resp.json();
+        document.getElementById('modal-title').textContent = name + ' / SKILL.md';
+        document.getElementById('modal-content').textContent = data.content;
+        document.getElementById('readme-modal').classList.remove('hidden');
+    } catch (e) {
+        console.error('Failed to load readme:', e);
+    }
+}
+
+function closeModal() {
+    document.getElementById('readme-modal').classList.add('hidden');
+}
+
+document.getElementById('readme-modal').addEventListener('click', function(e) {
+    if (e.target === this) closeModal();
+});
+
+document.addEventListener('DOMContentLoaded', loadSkills);
+</script>
+{% endblock %}

@@ -36,6 +36,9 @@ class AtlasOS:
         self._scheduler: Any = None
         self._knowledge: Any = None
         self._value_profile: Any = None
+        self._cost_tracker: Any = None
+        self._knowledge_sync: Any = None
+        self._value_guard: Any = None
 
     @classmethod
     def from_config(cls, config_path: str | Path = "config/atlas.yaml") -> AtlasOS:
@@ -119,7 +122,47 @@ class AtlasOS:
             await self._scheduler.start(task_callback=self._coordinator.route_task)
             logger.info("Scheduler started (tz=%s)", tz_name)
 
+        # 6. Extensions (require SkillEngine ExtensionAPI)
+        await self._activate_extensions(data_dir)
+
         logger.info("Atlas OS startup complete")
+
+    async def _activate_extensions(self, data_dir: Path) -> None:
+        """Wire KnowledgeSync, ValueGuard, and CostTracker into SkillEngine's EventBus."""
+        try:
+            from skillengine.events import get_extension_api
+            api = get_extension_api()
+        except (ImportError, Exception):
+            logger.debug("SkillEngine ExtensionAPI not available — extensions skipped")
+            return
+
+        from atlasos.extensions.cost_tracker import CostTrackerExtension
+        from atlasos.extensions.knowledge_sync import KnowledgeSyncExtension
+        from atlasos.extensions.value_guard import ValueGuardExtension
+
+        ext_cfg = self.config.get("extensions", {})
+
+        if ext_cfg.get("cost_tracker", {}).get("enabled", True):
+            cost_ext = CostTrackerExtension(data_dir=str(data_dir))
+            cost_ext.activate(api)
+            self._cost_tracker = cost_ext
+
+        if ext_cfg.get("knowledge_sync", {}).get("enabled", True):
+            use_llm = ext_cfg.get("knowledge_sync", {}).get("use_llm_extraction", True)
+            sync_ext = KnowledgeSyncExtension(
+                knowledge_graph=self._knowledge,
+                data_dir=str(data_dir),
+                use_llm_extraction=use_llm,
+            )
+            sync_ext.activate(api)
+            self._knowledge_sync = sync_ext
+
+        if ext_cfg.get("value_guard", {}).get("enabled", True) and self._value_profile:
+            from atlasos.values.history import ValueHistoryStore
+            history_store = ValueHistoryStore(data_dir=str(data_dir))
+            guard_ext = ValueGuardExtension(value_profile=self._value_profile, history_store=history_store)
+            guard_ext.activate(api)
+            self._value_guard = guard_ext
 
     async def shutdown(self) -> None:
         """Graceful shutdown."""
@@ -174,3 +217,11 @@ class AtlasOS:
     @property
     def scheduler(self) -> Any:
         return self._scheduler
+
+    @property
+    def cost_tracker(self) -> Any:
+        return self._cost_tracker
+
+    @property
+    def value_guard(self) -> Any:
+        return self._value_guard

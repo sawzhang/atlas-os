@@ -1,0 +1,109 @@
+{% extends "base.html" %}
+{% block title %}Knowledge — Atlas OS{% endblock %}
+
+{% block content %}
+<div class="mb-6">
+    <h1 class="text-2xl font-bold text-white">Knowledge Graph</h1>
+    <p class="text-gray-400 mt-1">Cross-agent facts and domain summaries.</p>
+</div>
+
+<!-- Domain selector -->
+<div class="bg-gray-900 border border-gray-800 rounded-xl p-5 mb-6">
+    <div class="flex flex-wrap items-center gap-3">
+        <label class="text-sm text-gray-400">Domain:</label>
+        <select id="domain-select" class="bg-gray-800 border border-gray-700 text-gray-200 rounded-md px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500">
+            <option value="">All Domains</option>
+        </select>
+        <button onclick="loadFacts()" class="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-md text-sm transition-colors">
+            Refresh
+        </button>
+    </div>
+</div>
+
+<!-- Facts table -->
+<div class="bg-gray-900 border border-gray-800 rounded-xl p-5">
+    <h2 class="text-sm font-semibold text-gray-300 mb-4">Facts</h2>
+    <div class="overflow-x-auto">
+        <table class="w-full text-sm">
+            <thead>
+                <tr class="text-left text-xs text-gray-500 border-b border-gray-800">
+                    <th class="pb-2 font-medium">Domain</th>
+                    <th class="pb-2 font-medium">Entity</th>
+                    <th class="pb-2 font-medium">Predicate</th>
+                    <th class="pb-2 font-medium">Value</th>
+                    <th class="pb-2 font-medium">Age</th>
+                    <th class="pb-2 font-medium">Weight</th>
+                </tr>
+            </thead>
+            <tbody id="facts-tbody">
+                <tr><td colspan="6" class="py-4 text-gray-500">Loading…</td></tr>
+            </tbody>
+        </table>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+async function loadDomains() {
+    try {
+        const resp = await fetch('/api/knowledge/domains');
+        const domains = await resp.json();
+        const select = document.getElementById('domain-select');
+        for (const d of domains) {
+            const opt = document.createElement('option');
+            opt.value = d;
+            opt.textContent = d.charAt(0).toUpperCase() + d.slice(1);
+            select.appendChild(opt);
+        }
+    } catch (e) {}
+}
+
+function ageLabel(isoTs) {
+    if (!isoTs) return '—';
+    const diff = (Date.now() - new Date(isoTs).getTime()) / 1000;
+    if (diff < 3600) return Math.floor(diff / 60) + 'm ago';
+    if (diff < 86400) return Math.floor(diff / 3600) + 'h ago';
+    return Math.floor(diff / 86400) + 'd ago';
+}
+
+function weightBadge(weight) {
+    const w = weight ?? 1;
+    if (w >= 0.7) return `<span class="px-2 py-0.5 rounded text-xs font-medium bg-green-900 text-green-300">${w.toFixed(2)}</span>`;
+    if (w >= 0.4) return `<span class="px-2 py-0.5 rounded text-xs font-medium bg-yellow-900 text-yellow-300">${w.toFixed(2)}</span>`;
+    return `<span class="px-2 py-0.5 rounded text-xs font-medium bg-red-900 text-red-300">${w.toFixed(2)}</span>`;
+}
+
+async function loadFacts() {
+    const domain = document.getElementById('domain-select').value;
+    const url = domain ? `/api/knowledge/facts?domain=${encodeURIComponent(domain)}&limit=100` : '/api/knowledge/facts?limit=100';
+    try {
+        const resp = await fetch(url);
+        const facts = await resp.json();
+        const tbody = document.getElementById('facts-tbody');
+        if (!facts.length) {
+            tbody.innerHTML = '<tr><td colspan="6" class="py-4 text-gray-500">No facts found.</td></tr>';
+            return;
+        }
+        tbody.innerHTML = facts.map(f => `
+            <tr class="border-b border-gray-800/50">
+                <td class="py-2 text-indigo-400">${f.domain}</td>
+                <td class="py-2 text-gray-300">${f.entity_id}</td>
+                <td class="py-2 text-cyan-300">${f.predicate}</td>
+                <td class="py-2 text-white">${f.value ?? '—'}</td>
+                <td class="py-2 text-gray-500">${ageLabel(f.asserted_at)}</td>
+                <td class="py-2">${weightBadge(f.weight)}</td>
+            </tr>
+        `).join('');
+    } catch (e) {
+        document.getElementById('facts-tbody').innerHTML = '<tr><td colspan="6" class="py-4 text-red-400">Error loading facts.</td></tr>';
+    }
+}
+
+document.addEventListener('DOMContentLoaded', async () => {
+    await loadDomains();
+    await loadFacts();
+});
+document.getElementById('domain-select').addEventListener('change', loadFacts);
+</script>
+{% endblock %}

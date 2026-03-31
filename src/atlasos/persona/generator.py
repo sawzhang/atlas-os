@@ -76,6 +76,9 @@ class ColleagueProfile:
     tags: list[str] = field(default_factory=list)
     requires_bins: list[str] = field(default_factory=list)
 
+    # Template inheritance
+    base_template: str | None = None
+
 
 class ColleagueSkillGenerator:
     """Generates dual-layer agent skills from ColleagueProfile instances."""
@@ -124,9 +127,23 @@ class ColleagueSkillGenerator:
 
     async def write_skill(self, profile: ColleagueProfile) -> Path:
         """Write all three files and return the skill directory path."""
+        # Template inheritance: merge base profile fields as defaults
+        if profile.base_template:
+            from atlasos.persona.library import PersonaLibrary
+            lib = PersonaLibrary()
+            base = lib.get_by_name(profile.base_template)
+            if base:
+                # Merge: base fields as defaults, profile overrides
+                merged = {**base, **{k: v for k, v in profile.__dict__.items() if v}}
+                profile = self.from_dict(merged)
+
         slug = self._to_slug(profile.name)
         skill_dir = self.output_dir / slug
         skill_dir.mkdir(parents=True, exist_ok=True)
+
+        # Version existing SKILL.md before overwriting
+        from atlasos.persona.versioning import save_version
+        save_version(skill_dir)
 
         work_md = self.generate_work_md(profile)
         persona_md = self.generate_persona_md(profile)
@@ -147,6 +164,12 @@ class ColleagueSkillGenerator:
         slug = re.sub(r"-+", "-", slug)
         return slug.strip("-")
 
+    def export(self, profile: "ColleagueProfile", output_path: "str | Path") -> None:
+        """Export a ColleagueProfile to a portable YAML file."""
+        import yaml
+        data = {k: v for k, v in profile.__dict__.items() if v is not None}
+        Path(output_path).write_text(yaml.dump(data, allow_unicode=True, sort_keys=False))
+
     @classmethod
     def from_dict(cls, data: dict, output_dir: Path | str = "./skills") -> ColleagueProfile:
         """Build a ColleagueProfile from a dictionary (e.g., from interview responses)."""
@@ -156,7 +179,7 @@ class ColleagueSkillGenerator:
         ]
         return ColleagueProfile(
             name=data["name"],
-            description=data["description"],
+            description=data.get("description", ""),
             emoji=data.get("emoji", "🤖"),
             domain_expertise=data.get("domain_expertise", ""),
             workflows=workflows,
@@ -172,4 +195,5 @@ class ColleagueSkillGenerator:
             allowed_tools=data.get("allowed_tools", ["Read", "Write", "Bash"]),
             tags=data.get("tags", [data.get("name", "")]),
             requires_bins=data.get("requires_bins", []),
+            base_template=data.get("base_template"),
         )

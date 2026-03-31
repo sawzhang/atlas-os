@@ -1,0 +1,131 @@
+{% extends "base.html" %}
+{% block title %}Overview — Atlas OS{% endblock %}
+
+{% block content %}
+<div class="mb-6">
+    <h1 class="text-2xl font-bold text-white">Overview</h1>
+    <p class="text-gray-400 mt-1">System status, recent tasks, and agent health.</p>
+</div>
+
+<!-- Stats cards -->
+<div class="grid grid-cols-1 md:grid-cols-3 gap-4 mb-8">
+    <div class="bg-gray-900 border border-gray-800 rounded-xl p-5">
+        <p class="text-xs font-medium text-gray-400 uppercase tracking-wide">Tasks Today</p>
+        <p id="tasks-today" class="text-3xl font-bold text-white mt-2">—</p>
+    </div>
+    <div class="bg-gray-900 border border-gray-800 rounded-xl p-5">
+        <p class="text-xs font-medium text-gray-400 uppercase tracking-wide">Active Agents</p>
+        <p id="active-agents" class="text-3xl font-bold text-white mt-2">—</p>
+    </div>
+    <div class="bg-gray-900 border border-gray-800 rounded-xl p-5">
+        <p class="text-xs font-medium text-gray-400 uppercase tracking-wide">Avg Success Rate</p>
+        <p id="success-rate" class="text-3xl font-bold text-green-400 mt-2">—</p>
+    </div>
+</div>
+
+<!-- Agent health -->
+<div class="bg-gray-900 border border-gray-800 rounded-xl p-5 mb-6">
+    <h2 class="text-sm font-semibold text-gray-300 mb-4">Agent Health</h2>
+    <div id="agent-health-container">
+        <p class="text-gray-500 text-sm">Loading…</p>
+    </div>
+</div>
+
+<!-- Recent tasks -->
+<div class="bg-gray-900 border border-gray-800 rounded-xl p-5">
+    <h2 class="text-sm font-semibold text-gray-300 mb-4">Recent Tasks (last 24h)</h2>
+    <div class="overflow-x-auto">
+        <table class="w-full text-sm">
+            <thead>
+                <tr class="text-left text-xs text-gray-500 border-b border-gray-800">
+                    <th class="pb-2 font-medium">Task ID</th>
+                    <th class="pb-2 font-medium">Skill</th>
+                    <th class="pb-2 font-medium">Status</th>
+                    <th class="pb-2 font-medium">Time</th>
+                </tr>
+            </thead>
+            <tbody id="tasks-tbody">
+                <tr><td colspan="4" class="py-4 text-gray-500">Loading…</td></tr>
+            </tbody>
+        </table>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+async function loadOverview() {
+    try {
+        const resp = await fetch('/api/overview');
+        const data = await resp.json();
+
+        document.getElementById('tasks-today').textContent = data.tasks_today ?? 0;
+
+        const agents = Object.entries(data.agent_health || {});
+        document.getElementById('active-agents').textContent = agents.length;
+
+        if (agents.length > 0) {
+            const avgRate = agents.reduce((sum, [, h]) => sum + (h.success_rate || 0), 0) / agents.length;
+            document.getElementById('success-rate').textContent = (avgRate * 100).toFixed(0) + '%';
+        } else {
+            document.getElementById('success-rate').textContent = 'N/A';
+        }
+
+        // Agent health table
+        const healthContainer = document.getElementById('agent-health-container');
+        if (agents.length === 0) {
+            healthContainer.innerHTML = '<p class="text-gray-500 text-sm">No agent data yet.</p>';
+        } else {
+            let html = '<div class="overflow-x-auto"><table class="w-full text-sm">';
+            html += '<thead><tr class="text-left text-xs text-gray-500 border-b border-gray-800">';
+            html += '<th class="pb-2 font-medium">Agent</th><th class="pb-2 font-medium">Success Rate</th>';
+            html += '<th class="pb-2 font-medium">Avg Latency</th><th class="pb-2 font-medium">Total Calls</th></tr></thead>';
+            html += '<tbody>';
+            for (const [name, h] of agents) {
+                const rate = ((h.success_rate || 0) * 100).toFixed(0);
+                html += `<tr class="border-b border-gray-800/50">
+                    <td class="py-2 text-cyan-400">${name}</td>
+                    <td class="py-2 text-green-400">${rate}%</td>
+                    <td class="py-2 text-gray-300">${(h.avg_latency_ms || 0).toFixed(0)}ms</td>
+                    <td class="py-2 text-gray-300">${h.total_calls || 0}</td>
+                </tr>`;
+            }
+            html += '</tbody></table></div>';
+            healthContainer.innerHTML = html;
+        }
+
+        // Recent tasks table
+        const tbody = document.getElementById('tasks-tbody');
+        if (!data.recent_tasks || data.recent_tasks.length === 0) {
+            tbody.innerHTML = '<tr><td colspan="4" class="py-4 text-gray-500">No tasks yet.</td></tr>';
+        } else {
+            tbody.innerHTML = data.recent_tasks.map(t => {
+                const statusColor = t.status === 'completed' ? 'text-green-400' :
+                                    t.status === 'failed'    ? 'text-red-400' :
+                                    'text-yellow-400';
+                const ts = t.ts ? new Date(t.ts).toLocaleTimeString() : '—';
+                return `<tr class="border-b border-gray-800/50">
+                    <td class="py-2 font-mono text-gray-400">${t.task_id}</td>
+                    <td class="py-2 text-cyan-300">${t.skill}</td>
+                    <td class="py-2 ${statusColor}">${t.status}</td>
+                    <td class="py-2 text-gray-500">${ts}</td>
+                </tr>`;
+            }).join('');
+        }
+    } catch (e) {
+        console.error('Failed to load overview:', e);
+    }
+}
+
+document.addEventListener('DOMContentLoaded', loadOverview);
+
+// WebSocket live updates
+try {
+    const ws = new WebSocket(`ws://${location.host}/ws/events`);
+    ws.onmessage = (e) => {
+        const msg = JSON.parse(e.data);
+        if (msg.type === 'tasks_update') loadOverview();
+    };
+} catch (e) {}
+</script>
+{% endblock %}

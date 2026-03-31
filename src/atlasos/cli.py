@@ -12,11 +12,16 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
+from atlasos.cli_knowledge import knowledge_app
+from atlasos.cli_values import values_app
+
 app = typer.Typer(
     name="atlas",
     help="Atlas OS — Personal Agent Operating System",
     no_args_is_help=True,
 )
+app.add_typer(knowledge_app, name="knowledge")
+app.add_typer(values_app, name="values")
 console = Console()
 
 
@@ -136,7 +141,39 @@ def status(
 
         await store.close()
 
+        # Cost tracking summary
+        _show_cost_summary(db_path.parent)
+
     asyncio.run(_status())
+
+
+def _show_cost_summary(data_dir: Path) -> None:
+    """Show LLM cost summary from cost_log.jsonl."""
+    from atlasos.extensions.cost_tracker import CostTrackerExtension
+
+    tracker = CostTrackerExtension(data_dir=str(data_dir))
+    daily = tracker.daily_summary(days=7)
+    if not daily:
+        return
+
+    cost_table = Table(title="LLM Cost (last 7 days)")
+    cost_table.add_column("Date", style="dim")
+    cost_table.add_column("Calls", style="cyan")
+    cost_table.add_column("Cost (USD)", style="yellow")
+    cost_table.add_column("Top Skills", style="white")
+
+    for row in daily:
+        top_skills = ", ".join(
+            f"{k}×{v}"
+            for k, v in sorted(row["skills"].items(), key=lambda x: -x[1])[:3]
+        )
+        cost_table.add_row(
+            row["date"],
+            str(row["calls"]),
+            f"${row['total_cost']:.4f}",
+            top_skills or "—",
+        )
+    console.print(cost_table)
 
 
 @app.command()
@@ -148,6 +185,42 @@ def init(
     cfg = _load_config(config)
     data_dir = Path(cfg.get("atlas", {}).get("data_dir", "./data"))
     _init_data_dir(data_dir, force=force)
+
+
+
+# ── Serve Command ─────────────────────────────────────────────────────────────
+
+@app.command("serve")
+def serve(
+    host: str = typer.Option("127.0.0.1", "--host", "-H"),
+    port: int = typer.Option(4242, "--port", "-p"),
+    config: str = typer.Option("config/atlas.yaml", "--config", "-c"),
+    reload: bool = typer.Option(False, "--reload", help="Auto-reload on code changes"),
+) -> None:
+    """Start the Atlas OS web dashboard."""
+    try:
+        import uvicorn
+    except ImportError:
+        console.print("[red]Web dependencies not installed.[/red]")
+        console.print("Run: [cyan]uv pip install 'atlas-os[web]'[/cyan]")
+        raise typer.Exit(1)
+
+    try:
+        from atlasos.web.app import create_app
+    except ImportError as e:
+        console.print(f"[red]Failed to load web module: {e}[/red]")
+        raise typer.Exit(1)
+
+    console.print(f"[green]Atlas OS Dashboard[/green] → http://{host}:{port}")
+
+    if reload:
+        uvicorn.run(
+            "atlasos.web.app:create_app",
+            factory=True, host=host, port=port, reload=True,
+        )
+    else:
+        app_instance = create_app(config_path=config)
+        uvicorn.run(app_instance, host=host, port=port)
 
 
 # ── Skill Subcommands ──────────────────────────────────────────────────────────
@@ -553,6 +626,10 @@ categories:
 
 monthly_income: 0     # fill in your income
 """
+
+
+from atlasos.cli_persona import persona_app
+app.add_typer(persona_app, name="persona")
 
 
 if __name__ == "__main__":
