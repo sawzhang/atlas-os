@@ -91,14 +91,33 @@ class AtlasOS:
         except ImportError:
             logger.warning("SkillEngine A2A not available — coordinator disabled")
 
-        # 4. Scheduler
-        self._scheduler = CronRunner(db_path=db_path)
+        # 4. Telegram notifier (optional)
+        from atlasos.notify.telegram import TelegramNotifier
+        notifier = TelegramNotifier.from_env()
+        if notifier:
+            logger.info("Telegram notifier configured")
+
+        # 5. Scheduler
+        scheduler_cfg = self.config.get("scheduler", {})
+        tz_name = scheduler_cfg.get("timezone", "UTC")
+        self._scheduler = CronRunner(db_path=db_path, tz_name=tz_name, notifier=notifier)
         await self._scheduler.initialize(seed_defaults=True)
 
-        scheduler_cfg = self.config.get("scheduler", {})
+        # Apply builtin job enabled/disabled from config
+        builtin_overrides = scheduler_cfg.get("builtin_jobs", {})
+        for job_key, job_cfg in builtin_overrides.items():
+            job_id = f"builtin-{job_key.replace('_', '-')}"
+            enabled = job_cfg.get("enabled", False)
+            job = next((j for j in self._scheduler.list_jobs() if j.job_id == job_id), None)
+            if job and job.enabled != enabled:
+                if enabled:
+                    await self._scheduler.enable_job(job_id)
+                else:
+                    await self._scheduler.disable_job(job_id)
+
         if scheduler_cfg.get("enabled", True) and self._coordinator:
             await self._scheduler.start(task_callback=self._coordinator.route_task)
-            logger.info("Scheduler started")
+            logger.info("Scheduler started (tz=%s)", tz_name)
 
         logger.info("Atlas OS startup complete")
 

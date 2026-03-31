@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
@@ -26,6 +27,23 @@ def _setup_logging(level: str = "INFO") -> None:
         datefmt="%H:%M:%S",
     )
 
+
+def _load_config(config_path: str) -> dict:
+    try:
+        import yaml
+        p = Path(config_path)
+        return yaml.safe_load(p.read_text()) if p.exists() else {}
+    except Exception:
+        return {}
+
+
+def _db_path(config_path: str) -> Path:
+    cfg = _load_config(config_path)
+    data_dir = Path(cfg.get("atlas", {}).get("data_dir", "./data"))
+    return data_dir / "atlas.db"
+
+
+# ── Main Commands ──────────────────────────────────────────────────────────────
 
 @app.command()
 def run(
@@ -61,6 +79,79 @@ def ask(
     asyncio.run(_ask())
 
 
+@app.command()
+def status(
+    config: str = typer.Option("config/atlas.yaml", "--config", "-c"),
+) -> None:
+    """Show Atlas OS status: recent tasks and agent health."""
+    _setup_logging("WARNING")
+
+    async def _status():
+        from atlasos.coordinator.store import CoordinatorStore
+
+        db_path = _db_path(config)
+        if not db_path.exists():
+            console.print("[yellow]Atlas OS has not been run yet. No data found.[/yellow]")
+            console.print("Run [cyan]atlas init[/cyan] to set up your data directory.")
+            return
+
+        store = CoordinatorStore(db_path=db_path)
+        await store.initialize()
+        tasks = await store.get_recent_tasks(hours=24, limit=10)
+        health = await store.load_latest_agent_health()
+
+        table = Table(title="Recent Tasks (last 24h)", show_lines=False)
+        table.add_column("Task ID", style="dim", max_width=10)
+        table.add_column("Skill", style="cyan")
+        table.add_column("Status")
+        table.add_column("Agent", style="white")
+        table.add_column("Time", style="dim")
+
+        for task in tasks:
+            style = "green" if task.status == "completed" else "red"
+            ts = task.created_at.strftime("%H:%M") if task.created_at else "—"
+            table.add_row(
+                task.task_id[:8],
+                task.skill_name,
+                f"[{style}]{task.status}[/{style}]",
+                task.routed_to or "—",
+                ts,
+            )
+        console.print(table)
+
+        if health:
+            h_table = Table(title="Agent Health")
+            h_table.add_column("Agent", style="cyan")
+            h_table.add_column("Success Rate", style="green")
+            h_table.add_column("Avg Latency")
+            h_table.add_column("Total Calls")
+            for name, snap in health.items():
+                h_table.add_row(
+                    name,
+                    f"{snap.success_rate:.0%}",
+                    f"{snap.avg_latency_ms:.0f}ms",
+                    str(snap.total_calls),
+                )
+            console.print(h_table)
+
+        await store.close()
+
+    asyncio.run(_status())
+
+
+@app.command()
+def init(
+    config: str = typer.Option("config/atlas.yaml", "--config", "-c"),
+    force: bool = typer.Option(False, "--force", help="Overwrite existing files"),
+) -> None:
+    """Initialize Atlas OS data directory with template files."""
+    cfg = _load_config(config)
+    data_dir = Path(cfg.get("atlas", {}).get("data_dir", "./data"))
+    _init_data_dir(data_dir, force=force)
+
+
+# ── Skill Subcommands ──────────────────────────────────────────────────────────
+
 @app.command("skill")
 def skill_command(
     action: str = typer.Argument(..., help="Action: new | list"),
@@ -77,16 +168,188 @@ def skill_command(
         raise typer.Exit(1)
 
 
+# ── Jobs Subcommands ───────────────────────────────────────────────────────────
+
+@app.command("jobs")
+def jobs_command(
+    action: str = typer.Argument("list", help="Action: list | enable | disable | trigger | history"),
+    job_id: Optional[str] = typer.Argument(None, help="Job ID"),
+    config: str = typer.Option("config/atlas.yaml", "--config", "-c"),
+) -> None:
+    """Manage scheduled jobs.
+
+    \b
+    Examples:
+      atlas jobs list
+      atlas jobs enable builtin-health-checkin
+      atlas jobs disable builtin-health-checkin
+      atlas jobs trigger builtin-daily-brief
+      atlas jobs history builtin-daily-brief
+    """
+    _setup_logging("WARNING")
+    db_path = _db_path(config)
+
+    if action == "list":
+        asyncio.run(_jobs_list(db_path))
+    elif action == "enable":
+        if not job_id:
+            console.print("[red]Provide a job ID: atlas jobs enable <job-id>[/red]")
+            raise typer.Exit(1)
+        asyncio.run(_jobs_set_enabled(db_path, job_id, True))
+    elif action == "disable":
+        if not job_id:
+            console.print("[red]Provide a job ID: atlas jobs disable <job-id>[/red]")
+            raise typer.Exit(1)
+        asyncio.run(_jobs_set_enabled(db_path, job_id, False))
+    elif action == "trigger":
+        if not job_id:
+            console.print("[red]Provide a job ID: atlas jobs trigger <job-id>[/red]")
+            raise typer.Exit(1)
+        asyncio.run(_jobs_trigger(db_path, job_id))
+    elif action == "history":
+        asyncio.run(_jobs_history(db_path, job_id))
+    else:
+        console.print(f"[red]Unknown action: {action}[/red]")
+        raise typer.Exit(1)
+
+
+# ── Jobs Helpers ───────────────────────────────────────────────────────────────
+
+async def _jobs_list(db_path: Path) -> None:
+    from atlasos.scheduler.cron_runner import CronRunner
+
+    runner = CronRunner(db_path=db_path)
+    await runner.initialize(seed_defaults=True)
+
+    table = Table(title="Scheduled Jobs", show_lines=False)
+    table.add_column("ID", style="dim")
+    table.add_column("Skill", style="cyan")
+    table.add_column("Schedule", style="white")
+    table.add_column("Enabled")
+    table.add_column("Last Run", style="dim")
+    table.add_column("Next Run", style="dim")
+    table.add_column("Description")
+
+    for job in sorted(runner.list_jobs(), key=lambda j: j.job_id):
+        enabled_str = "[green]✓[/green]" if job.enabled else "[dim]✗[/dim]"
+        last = job.last_run_at.strftime("%m-%d %H:%M") if job.last_run_at else "never"
+        nxt = job.next_run_at.strftime("%m-%d %H:%M") if job.next_run_at else "—"
+        table.add_row(
+            job.job_id,
+            job.skill_name,
+            job.cron_expr,
+            enabled_str,
+            last,
+            nxt,
+            job.description[:50] + ("…" if len(job.description) > 50 else ""),
+        )
+
+    console.print(table)
+    await runner.stop()
+
+
+async def _jobs_set_enabled(db_path: Path, job_id: str, enabled: bool) -> None:
+    from atlasos.scheduler.cron_runner import CronRunner
+
+    runner = CronRunner(db_path=db_path)
+    await runner.initialize(seed_defaults=False)
+
+    if job_id not in {j.job_id for j in runner.list_jobs()}:
+        console.print(f"[red]Job not found: {job_id}[/red]")
+        await runner.stop()
+        return
+
+    if enabled:
+        await runner.enable_job(job_id)
+        console.print(f"[green]✓ Enabled:[/green] {job_id}")
+    else:
+        await runner.disable_job(job_id)
+        console.print(f"[dim]✗ Disabled:[/dim] {job_id}")
+
+    await runner.stop()
+
+
+async def _jobs_trigger(db_path: Path, job_id: str) -> None:
+    """Manually fire a job now (without waiting for its schedule).
+
+    Note: without SkillEngine running, this routes through a stub.
+    For full execution, use `atlas run` and the coordinator.
+    """
+    from atlasos.scheduler.cron_runner import CronRunner
+
+    runner = CronRunner(db_path=db_path)
+    await runner.initialize(seed_defaults=False)
+
+    if job_id not in {j.job_id for j in runner.list_jobs()}:
+        console.print(f"[red]Job not found: {job_id}[/red]")
+        await runner.stop()
+        return
+
+    console.print(f"[cyan]Triggering:[/cyan] {job_id}…")
+
+    # Stub callback when coordinator is not running
+    async def _stub_callback(req):
+        skill = getattr(req, "skill_name", "?")
+        prompt = getattr(req, "input_text", "")
+        console.print(f"\n[dim]Would invoke skill '[cyan]{skill}[/cyan]' with:[/dim]")
+        console.print(f"[white]{prompt[:300]}[/white]")
+        return type("Resp", (), {"status": type("S", (), {"value": "completed"})(), "output": "(stub)"})()
+
+    runner._task_callback = _stub_callback
+    result = await runner.trigger_now(job_id)
+
+    if result:
+        style = "green" if result.success else "red"
+        console.print(f"\n[{style}]{'✓ Success' if result.success else '✗ Failed'}[/{style}] "
+                      f"({result.duration_ms:.0f}ms)")
+
+    await runner.stop()
+
+
+async def _jobs_history(db_path: Path, job_id: str | None) -> None:
+    from atlasos.scheduler.job_store import JobStore
+
+    store = JobStore(db_path=db_path)
+    await store.initialize()
+    results = await store.get_history(job_id=job_id, limit=20)
+
+    if not results:
+        console.print("[yellow]No job history found.[/yellow]")
+        return
+
+    table = Table(title=f"Job History{f': {job_id}' if job_id else ''}")
+    table.add_column("Job ID", style="dim")
+    table.add_column("Run At", style="dim")
+    table.add_column("Status")
+    table.add_column("Duration")
+    table.add_column("Output / Error")
+
+    for r in results:
+        style = "green" if r.success else "red"
+        ts = r.run_at.strftime("%m-%d %H:%M") if r.run_at else "—"
+        detail = (r.output or r.error or "—")[:60]
+        table.add_row(
+            r.job_id,
+            ts,
+            f"[{style}]{'ok' if r.success else 'fail'}[/{style}]",
+            f"{r.duration_ms:.0f}ms",
+            detail,
+        )
+    console.print(table)
+
+
+# ── Skill Helpers ──────────────────────────────────────────────────────────────
+
 def _list_skills(skills_dir: str) -> None:
     skills_path = Path(skills_dir)
     if not skills_path.exists():
         console.print(f"[yellow]No skills directory at {skills_dir}[/yellow]")
         return
 
-    table = Table(title="Atlas OS Skills", show_header=True)
+    table = Table(title="Atlas OS Skills", show_lines=False)
     table.add_column("Name", style="cyan")
-    table.add_column("Description", style="white")
-    table.add_column("Has Persona", style="green")
+    table.add_column("Description")
+    table.add_column("Persona", style="green")
 
     for skill_dir in sorted(skills_path.iterdir()):
         if not skill_dir.is_dir():
@@ -97,11 +360,8 @@ def _list_skills(skills_dir: str) -> None:
 
         description = "—"
         has_persona = (skill_dir / "persona.md").exists()
-
-        # Extract description from frontmatter
         try:
-            content = skill_md.read_text()
-            for line in content.splitlines():
+            for line in skill_md.read_text().splitlines():
                 if line.startswith("description:"):
                     description = line.split(":", 1)[1].strip().strip('"')
                     break
@@ -114,23 +374,20 @@ def _list_skills(skills_dir: str) -> None:
 
 
 def _create_skill_interactive(skills_dir: str, name: str | None) -> None:
-    """Interactive skill creation via ColleagueSkillGenerator."""
     from atlasos.persona.generator import ColleagueProfile, ColleagueSkillGenerator, WorkflowItem
     from atlasos.persona.templates import INTERVIEW_QUESTIONS
 
     console.print("\n[bold cyan]Atlas OS — New Skill Generator[/bold cyan]")
     console.print("Answer a few questions to create your new agent skill.\n")
 
-    # Collect profile via prompts
     skill_name = name or typer.prompt(INTERVIEW_QUESTIONS["name"])
     description = typer.prompt(INTERVIEW_QUESTIONS["description"])
     emoji = typer.prompt(INTERVIEW_QUESTIONS["emoji"], default="🤖")
     domain_expertise = typer.prompt(INTERVIEW_QUESTIONS["domain_expertise"])
     communication_style = typer.prompt(INTERVIEW_QUESTIONS["communication_style"])
-    tags_raw = typer.prompt("Tags (comma-separated, e.g. work,productivity)", default=skill_name)
+    tags_raw = typer.prompt("Tags (comma-separated)", default=skill_name)
 
-    # Collect 3 core workflows
-    console.print("\n[dim]Now describe the 3 main workflows for this agent.[/dim]")
+    console.print("\n[dim]Describe the 3 main workflows for this agent.[/dim]")
     workflows = []
     for i in range(1, 4):
         wf_name = typer.prompt(f"  Workflow {i} name", default=f"workflow-{i}")
@@ -156,73 +413,146 @@ def _create_skill_interactive(skills_dir: str, name: str | None) -> None:
     asyncio.run(_write())
 
 
-@app.command()
-def status(
-    config: str = typer.Option("config/atlas.yaml", "--config", "-c"),
-) -> None:
-    """Show Atlas OS status: jobs, recent tasks, agent health."""
-    _setup_logging("WARNING")
+# ── Init Helper ────────────────────────────────────────────────────────────────
 
-    async def _status():
-        from atlasos.coordinator.store import CoordinatorStore
+def _init_data_dir(data_dir: Path, force: bool = False) -> None:
+    """Create the data directory structure with template files."""
+    data_dir.mkdir(parents=True, exist_ok=True)
 
-        config_data = {}
-        try:
-            import yaml
-            config_data = yaml.safe_load(Path(config).read_text()) if Path(config).exists() else {}
-        except Exception:
-            pass
+    subdirs = ["health", "finance", "learning", "learning/notes", "relationships"]
+    for sub in subdirs:
+        (data_dir / sub).mkdir(parents=True, exist_ok=True)
 
-        data_dir = Path(config_data.get("atlas", {}).get("data_dir", "./data"))
-        db_path = data_dir / "atlas.db"
+    templates = {
+        "tasks.md": _TASKS_TEMPLATE,
+        "projects.md": _PROJECTS_TEMPLATE,
+        "goals.md": _GOALS_TEMPLATE,
+        "daily-context.md": _DAILY_CONTEXT_TEMPLATE,
+        "relationships/contacts.md": _CONTACTS_TEMPLATE,
+        "learning/goals.md": _LEARNING_GOALS_TEMPLATE,
+        "learning/review-schedule.md": _REVIEW_SCHEDULE_TEMPLATE,
+        "finance/budget.yaml": _BUDGET_TEMPLATE,
+    }
 
-        if not db_path.exists():
-            console.print("[yellow]Atlas OS has not been run yet. No data found.[/yellow]")
-            return
+    created, skipped = 0, 0
+    for filename, content in templates.items():
+        path = data_dir / filename
+        if path.exists() and not force:
+            skipped += 1
+            continue
+        path.write_text(content)
+        created += 1
 
-        store = CoordinatorStore(db_path=db_path)
-        await store.initialize()
+    console.print(f"[green]✓ Data directory:[/green] {data_dir}")
+    console.print(f"  Created: {created} files, Skipped (already exist): {skipped}")
+    if skipped > 0:
+        console.print(f"  Use [cyan]--force[/cyan] to overwrite existing files.")
+    console.print(f"\n[dim]Next: fill in your data and run [cyan]atlas run[/cyan][/dim]")
 
-        tasks = await store.get_recent_tasks(hours=24, limit=10)
-        health = await store.load_latest_agent_health()
 
-        # Tasks table
-        table = Table(title="Recent Tasks (last 24h)")
-        table.add_column("Task ID", style="dim", max_width=12)
-        table.add_column("Skill", style="cyan")
-        table.add_column("Status", style="green")
-        table.add_column("Agent", style="white")
+# ── File Templates ─────────────────────────────────────────────────────────────
 
-        for task in tasks:
-            status_style = "green" if task.status == "completed" else "red"
-            table.add_row(
-                task.task_id[:8],
-                task.skill_name,
-                f"[{status_style}]{task.status}[/{status_style}]",
-                task.routed_to or "—",
-            )
-        console.print(table)
+_TASKS_TEMPLATE = """\
+# Tasks
 
-        # Agent health
-        if health:
-            h_table = Table(title="Agent Health")
-            h_table.add_column("Agent", style="cyan")
-            h_table.add_column("Success Rate", style="green")
-            h_table.add_column("Avg Latency", style="white")
-            h_table.add_column("Total Calls")
+## Today
+- [ ] Example task 1
+- [ ] Example task 2
 
-            for name, snap in health.items():
-                h_table.add_row(
-                    name,
-                    f"{snap.success_rate:.0%}",
-                    f"{snap.avg_latency_ms:.0f}ms",
-                    str(snap.total_calls),
-                )
-            console.print(h_table)
+## This Week
+- [ ] Example project task
 
-        await store.close()
+## Backlog
+- [ ] Future idea
+"""
 
-    asyncio.run(_status())
+_PROJECTS_TEMPLATE = """\
+# Projects
+
+| Project | Status | Next Action | Deadline | Blockers |
+|---------|--------|-------------|----------|----------|
+| Example Project | In Progress | Write first draft | 2025-04-15 | None |
+"""
+
+_GOALS_TEMPLATE = """\
+# Goals
+
+## Active Goals
+
+### Goal 1: [Your goal here]
+- **Why**: [Motivation]
+- **Target date**: YYYY-MM-DD
+- **Progress**: 0%
+- **Next milestone**: [First step]
+
+## Completed Goals
+(move goals here when done)
+"""
+
+_DAILY_CONTEXT_TEMPLATE = """\
+# Daily Context
+
+*Updated by chief-of-staff. Provides persistent context across conversations.*
+
+## Current Focus
+(What matters most right now)
+
+## Active Projects
+(2-3 key projects in flight)
+
+## Watch Out For
+(Known risks or blockers)
+
+## Energy / Health Notes
+(Any relevant health context affecting capacity)
+"""
+
+_CONTACTS_TEMPLATE = """\
+# Relationships
+
+| Name | Type | Last Contact | Notes | Priority |
+|------|------|-------------|-------|----------|
+| Example Person | Friend | 2025-01-01 | Met at conference | High |
+"""
+
+_LEARNING_GOALS_TEMPLATE = """\
+# Learning Goals
+
+## Active
+- **Topic**: [What you're learning]
+  - Resources: [Book/course/resource]
+  - Time commitment: X hours/week
+  - Target: [What "done" looks like]
+
+## Completed
+(move here when done)
+"""
+
+_REVIEW_SCHEDULE_TEMPLATE = """\
+# Spaced Repetition Review Schedule
+
+| Topic | Domain | Last Reviewed | Next Review | Ease (1-5) |
+|-------|--------|--------------|-------------|------------|
+| Example concept | learning | 2025-01-01 | 2025-01-08 | 3 |
+"""
+
+_BUDGET_TEMPLATE = """\
+# Monthly Budget
+
+currency: USD
+
+categories:
+  housing: 0          # rent/mortgage
+  food: 0             # groceries + dining
+  transport: 0        # transit/fuel/car
+  health: 0           # gym/insurance/medical
+  learning: 0         # courses/books
+  entertainment: 0    # subscriptions/fun
+  savings: 0          # target monthly savings
+  misc: 0             # everything else
+
+monthly_income: 0     # fill in your income
+"""
 
 
 if __name__ == "__main__":
